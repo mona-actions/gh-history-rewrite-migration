@@ -183,6 +183,62 @@ Run `gh history-rewrite-migration <command> --help` for the full flag surface.
 
 ---
 
+## Advanced troubleshooting: exclude refs before rewriting
+
+The hidden `--exclude-ref-pattern` flag is available on `migrate` and `rewrite`.
+Use it only when you have identified refs whose history should not migrate:
+
+```bash
+gh history-rewrite-migration migrate \
+    --org acme --repo legacy-monorepo --target-org acme-cloud \
+    --work-dir ./work-legacy-monorepo \
+    --strip-large-files \
+    --exclude-ref-pattern 'refs/__gh__/*' \
+    --non-interactive --yes --confirm
+```
+
+Quote patterns to prevent shell expansion. Repeat the flag for additional
+patterns; commas are literal, not separators. A pattern is a full `refs/` name
+with at most one `*`, which matches zero or more characters **including `/`**.
+Other glob syntax is rejected. An exact name matches only that ref. Nothing is
+excluded by default, and the flag is intentionally absent from normal help.
+
+Matching refs are deleted from the **extracted main repository only**, before
+analysis, blob scanning, or filter-repo starts. The source, raw archives, and
+companion wiki remain unchanged. The explicit flag authorizes deletion in that
+copy without another prompt; existing strip/import gates still apply. A
+zero-match selection warns and continues. Selections that delete every
+resolvable ref or dangle a retained symbolic ref (including HEAD) are rejected.
+
+After deleting refs, the tool expires main-repo reflogs and runs
+`git gc --prune=now`, including for ref-only runs. This removes normally
+unreachable objects before scanning and re-tarring; a later rewrite can run its
+own GC again. Shared history reachable from retained refs is preserved. Cleanup
+adds runtime, disk I/O, and memory use; it does not guarantee that a migration
+will fit a particular runner or securely erase all excluded data. Kept packs,
+alternate object stores, and other retention roots can retain objects.
+
+**Metadata is not repaired for excluded history.** Commits reachable only from
+excluded refs are absent from filter-repo's commit-map. Metadata SHAs without a
+mapping remain unchanged and may cause import failures. Broken/dangling refs
+omitted by Git's ref enumeration are unsupported and are not repaired or
+guaranteed to be excluded.
+
+Report-only `--analyze` rejects exclusions; combine it with
+`--strip-large-files` for path-based stripping after exclusion. There is no
+ref-exclusion preview mode.
+
+The work directory records normalized patterns in `.exclude-ref-patterns.json`.
+A combined-mode export's extracted inputs are first saved as raw archives so
+retries do not require another export or reuse an already modified repository.
+A failed attempt re-extracts from the raw archive and discards its stale
+commit-map on retry. Completed archives are reused only with the same patterns
+(order and duplicates do not matter). Use a **fresh work directory** to add,
+remove, or change exclusions after completion; `--resume` does not rebuild
+completed artifacts. Do not selectively delete final archives or the state file.
+
+---
+
 ## Limitations
 
 - **Single-repo only.** Multi-repo migration archives are rejected, but a companion wiki repo (`<name>.wiki.git`) next to the main repo is allowed. Run the orchestrator once per main repository.

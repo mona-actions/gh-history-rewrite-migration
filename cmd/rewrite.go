@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/mona-actions/gh-history-rewrite-migration/internal/atomicfs"
 	"github.com/mona-actions/gh-history-rewrite-migration/internal/filterrepo"
 	"github.com/mona-actions/gh-history-rewrite-migration/internal/largefiles"
 	"github.com/mona-actions/gh-history-rewrite-migration/internal/output"
@@ -44,6 +45,8 @@ func init() {
 	rewriteCmd.Flags().StringSlice("filter-repo-script", nil, "Path to a user filter-repo callback script (repeatable)")
 	rewriteCmd.Flags().StringSlice("filter-repo-flag", nil, "Raw filter-repo flag/arg to pass through (repeatable)")
 	rewriteCmd.Flags().StringSlice("pre-rewrite-script", nil, "Path to an executable that filters the raw git fast-export stream before filter-repo parses it (repeatable; for history that crashes the parser, e.g. malformed author idents)")
+	rewriteCmd.Flags().StringArray("exclude-ref-pattern", nil, "Delete matching main-repo refs before rewriting (repeatable; full refs/ name with at most one recursive *)")
+	_ = rewriteCmd.Flags().MarkHidden("exclude-ref-pattern")
 	rewriteCmd.Flags().Bool("yes", false, "Skip the strip-confirmation prompt (Gate 1)")
 	rewriteCmd.Flags().Bool("non-interactive", false, "Error rather than prompt when a gate would block")
 
@@ -51,13 +54,21 @@ func init() {
 }
 
 func runRewrite(cmd *cobra.Command, _ []string) error {
-	if err := checkRequiredVars("WORK_DIR"); err != nil {
-		return err
-	}
-
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	stripFlag, _ := cmd.Flags().GetBool("strip-large-files")
+	analyze, _ := cmd.Flags().GetBool("analyze")
+	excludePatterns, _ := cmd.Flags().GetStringArray("exclude-ref-pattern")
+	excludePatterns, err := rewriter.ValidateRefExclusions(ctx, excludePatterns, analyze, stripFlag)
+	if err != nil {
+		return err
+	}
+
+	if err := checkRequiredVars("WORK_DIR"); err != nil {
+		return err
 	}
 
 	wd, err := workdir.New(resolveWorkDir(cmd))
@@ -79,8 +90,6 @@ func runRewrite(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("invalid --large-file-threshold: %w", err)
 	}
 
-	stripFlag, _ := cmd.Flags().GetBool("strip-large-files")
-	analyze, _ := cmd.Flags().GetBool("analyze")
 	scripts, _ := cmd.Flags().GetStringSlice("filter-repo-script")
 	flags, _ := cmd.Flags().GetStringSlice("filter-repo-flag")
 	preScripts, _ := cmd.Flags().GetStringSlice("pre-rewrite-script")
@@ -98,6 +107,7 @@ func runRewrite(cmd *cobra.Command, _ []string) error {
 		FilterRepoScripts:  scripts,
 		FilterRepoFlags:    flags,
 		PreRewriteScripts:  preScripts,
+		ExcludeRefPatterns: excludePatterns,
 		SkipConfirm:        yes,
 		NonInteractive:     nonInteractive,
 	}
@@ -136,6 +146,10 @@ func runRewrite(cmd *cobra.Command, _ []string) error {
 			remapRes.CommitsRemapped, remapRes.FilesScanned))
 	} else {
 		output.Warn("no commit-map found; skipping metadata remap (filter-repo produced no rewrites)")
+		// Copy the raw metadata archive so import still finds it.
+		if err := atomicfs.CopyFile(wd.RawMetadataArchive(), wd.MetadataArchive()); err != nil {
+			return fmt.Errorf("failed to copy metadata archive (re-run export if missing): %w", err)
+		}
 	}
 
 	return nil

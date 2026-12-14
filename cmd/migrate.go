@@ -79,6 +79,8 @@ func init() {
 	migrateCmd.Flags().StringSlice("filter-repo-script", nil, "Path to a user filter-repo callback script (repeatable)")
 	migrateCmd.Flags().StringSlice("filter-repo-flag", nil, "Raw filter-repo flag/arg to pass through (repeatable)")
 	migrateCmd.Flags().StringSlice("pre-rewrite-script", nil, "Path to an executable that filters the raw git fast-export stream before filter-repo parses it (repeatable; for history that crashes the parser, e.g. malformed author idents)")
+	migrateCmd.Flags().StringArray("exclude-ref-pattern", nil, "Delete matching main-repo refs before rewriting (repeatable; full refs/ name with at most one recursive *)")
+	_ = migrateCmd.Flags().MarkHidden("exclude-ref-pattern")
 
 	// Phase: import.
 	migrateCmd.Flags().Bool("use-github-storage", false, "Use GitHub's blob storage (required for GHES migrations)")
@@ -108,6 +110,19 @@ func init() {
 // resolution that subcommand-only flags (target-repo, confirm) need,
 // constructs each phase, and hands them to the orchestrator.
 func runMigrate(cmd *cobra.Command, _ []string) error {
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	analyze, _ := cmd.Flags().GetBool("analyze")
+	stripLarge, _ := cmd.Flags().GetBool("strip-large-files")
+	excludePatterns, _ := cmd.Flags().GetStringArray("exclude-ref-pattern")
+	excludePatterns, err := rewriter.ValidateRefExclusions(ctx, excludePatterns, analyze, stripLarge)
+	if err != nil {
+		return err
+	}
+
 	if err := checkRequiredVars("ORG", "REPO", "TARGET_ORG", "WORK_DIR", "SOURCE_HOSTNAME"); err != nil {
 		return err
 	}
@@ -119,11 +134,6 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 	// GH_PAT is checked again inside the importer; we deliberately
 	// don't fail-fast here because doctor is a more user-friendly
 	// place to surface this.
-
-	ctx := cmd.Context()
-	if ctx == nil {
-		ctx = context.Background()
-	}
 
 	// target-repo defaults to --repo, mirroring import.go.
 	targetRepo, _ := cmd.Flags().GetString("target-repo")
@@ -141,8 +151,6 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 	nonInteractive, _ := cmd.Flags().GetBool("non-interactive")
 	resume, _ := cmd.Flags().GetBool("resume")
 	skipDoctor, _ := cmd.Flags().GetBool("skip-doctor")
-	stripLarge, _ := cmd.Flags().GetBool("strip-large-files")
-	analyze, _ := cmd.Flags().GetBool("analyze")
 	lockRepos, _ := cmd.Flags().GetBool("lock-repositories")
 	if err := validateAnalyzeLock(analyze, stripLarge, lockRepos); err != nil {
 		return err
@@ -150,7 +158,6 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 	scripts, _ := cmd.Flags().GetStringSlice("filter-repo-script")
 	frFlags, _ := cmd.Flags().GetStringSlice("filter-repo-flag")
 	preScripts, _ := cmd.Flags().GetStringSlice("pre-rewrite-script")
-
 	// Import-phase flags.
 	useGHStorage, _ := cmd.Flags().GetBool("use-github-storage")
 	azureConn, _ := cmd.Flags().GetString("azure-storage-connection-string")
@@ -228,6 +235,7 @@ func runMigrate(cmd *cobra.Command, _ []string) error {
 		FilterRepoScripts:  scripts,
 		FilterRepoFlags:    frFlags,
 		PreRewriteScripts:  preScripts,
+		ExcludeRefPatterns: excludePatterns,
 		SkipConfirm:        yes,
 		NonInteractive:     nonInteractive,
 	})
