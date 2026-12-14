@@ -14,6 +14,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/mona-actions/gh-commit-remap/pkg/archive"
@@ -42,8 +43,10 @@ type Input struct {
 	FilterRepoScripts []string
 	FilterRepoFlags   []string
 	PreRewriteScripts []string
-	SkipConfirm       bool
-	NonInteractive    bool
+	// ExcludeRefPatterns selects main-repo refs to remove before scanning history.
+	ExcludeRefPatterns []string
+	SkipConfirm        bool
+	NonInteractive     bool
 }
 
 // Config holds user-supplied configuration for a rewrite run.
@@ -69,7 +72,8 @@ type Config struct {
 	// PreRewriteScripts are user-supplied executables that filter the raw
 	// `git fast-export` stream before filter-repo parses it; non-empty means
 	// the rewrite uses the stdin pipeline form.
-	PreRewriteScripts []string
+	PreRewriteScripts  []string
+	ExcludeRefPatterns []string
 	// SkipConfirm bypasses the Gate-1 confirmation prompt before strip.
 	SkipConfirm bool
 	// NonInteractive turns any would-be prompt into a hard error so
@@ -131,6 +135,7 @@ type Rewriter struct {
 	// Injectable for tests.
 	confirm confirmFn
 	isTTY   func() bool
+	refGit  refGitFn
 }
 
 // New constructs a Rewriter wired to production filterrepo / largefiles
@@ -151,6 +156,7 @@ func newWithDeps(wd *workdir.WorkDir, runner runnerIface, analyzer analyzerIface
 		cfg:      cfg,
 		confirm:  output.Confirm,
 		isTTY:    output.IsTerminal,
+		refGit:   runRefGit,
 	}
 }
 
@@ -179,6 +185,10 @@ func (r *Rewriter) Run(ctx context.Context, inputs ...Input) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	patterns, err := ValidateRefExclusions(ctx, in.ExcludeRefPatterns, in.Analyze, in.StripLargeFiles)
+	if err != nil {
+		return nil, err
+	}
 	r.wd = in.WorkDir
 	r.cfg = Config{
 		StripLargeFiles:    in.StripLargeFiles,
@@ -187,6 +197,7 @@ func (r *Rewriter) Run(ctx context.Context, inputs ...Input) (*Result, error) {
 		FilterRepoScripts:  append([]string(nil), in.FilterRepoScripts...),
 		FilterRepoFlags:    append([]string(nil), in.FilterRepoFlags...),
 		PreRewriteScripts:  append([]string(nil), in.PreRewriteScripts...),
+		ExcludeRefPatterns: patterns,
 		SkipConfirm:        in.SkipConfirm,
 		NonInteractive:     in.NonInteractive,
 	}
@@ -200,9 +211,38 @@ func (r *Rewriter) Run(ctx context.Context, inputs ...Input) (*Result, error) {
 	extractDir := in.WorkDir.GitExtractedDir()
 	finalArchive := in.WorkDir.GitArchive()
 
+	recordedPatterns, hasRefState, err := r.readRefExclusions()
+	if err != nil {
+		return nil, err
+	}
+	if len(patterns) > 0 {
+		r.warn(excludedMetadataWarning)
+	}
 	if atomicfs.IsFileComplete(finalArchive) {
+		if !slices.Equal(recordedPatterns, patterns) {
+			return nil, errors.New("--exclude-ref-pattern differs from the completed git archive; use a fresh work directory")
+		}
 		r.info("rewritten git archive already exists; skipping")
-		return r.cachedResult(), nil
+		result := r.cachedResult()
+		if len(patterns) > 0 {
+			result.Warnings = append(result.Warnings, excludedMetadataWarning)
+		}
+		return result, nil
+	}
+
+	refAttempt := len(patterns) > 0 || hasRefState
+	if refAttempt {
+		if err := r.preserveRefInputs(hasRefState); err != nil {
+			return nil, err
+		}
+		if err := removeRewriteArtifact(r.wd.CommitMap()); err != nil {
+			return nil, err
+		}
+	}
+	if hasRefState {
+		if err := atomicfs.RemoveDirComplete(extractDir); err != nil {
+			return nil, err
+		}
 	}
 
 	repos, err := r.extractRepos()
@@ -220,8 +260,22 @@ func (r *Rewriter) Run(ctx context.Context, inputs ...Input) (*Result, error) {
 	if err := r.validateScripts(); err != nil {
 		return nil, err
 	}
+	if refAttempt {
+		if err := atomicfs.RemoveDirComplete(extractDir); err != nil {
+			return nil, err
+		}
+		if err := r.writeRefExclusions(); err != nil {
+			return nil, fmt.Errorf("write ref exclusion state: %w", err)
+		}
+	}
+	if err := r.excludeRefs(ctx, repos.Main); err != nil {
+		return nil, err
+	}
 
 	result := &Result{}
+	if len(patterns) > 0 {
+		result.Warnings = append(result.Warnings, excludedMetadataWarning)
+	}
 	r.addWikiWarning(repos, result)
 
 	var pathsFromFile string
@@ -293,6 +347,15 @@ func (r *Rewriter) Run(ctx context.Context, inputs ...Input) (*Result, error) {
 		}
 	}
 
+	if len(patterns) > 0 {
+		_, remaining, err := r.excludedRefs(ctx, repos.Main)
+		if err != nil {
+			return nil, err
+		}
+		if len(remaining) > 0 {
+			return nil, fmt.Errorf("rewrite recreated excluded ref %s; refusing to archive", remaining[0].name)
+		}
+	}
 	if err := atomicfs.WriteFileAtomicPath(finalArchive, func(partialPath string) error {
 		return archive.ReTarDir(extractDir, partialPath)
 	}); err != nil {
@@ -386,15 +449,16 @@ func (r *Rewriter) resolveInput(inputs []Input) (Input, error) {
 		threshold = defaultLargeFileThreshold
 	}
 	return Input{
-		WorkDir:           r.wd,
-		LargeFileThresh:   threshold,
-		StripLargeFiles:   r.cfg.StripLargeFiles,
-		Analyze:           r.cfg.Analyze,
-		FilterRepoScripts: append([]string(nil), r.cfg.FilterRepoScripts...),
-		FilterRepoFlags:   append([]string(nil), r.cfg.FilterRepoFlags...),
-		PreRewriteScripts: append([]string(nil), r.cfg.PreRewriteScripts...),
-		SkipConfirm:       r.cfg.SkipConfirm,
-		NonInteractive:    r.cfg.NonInteractive,
+		WorkDir:            r.wd,
+		LargeFileThresh:    threshold,
+		StripLargeFiles:    r.cfg.StripLargeFiles,
+		Analyze:            r.cfg.Analyze,
+		FilterRepoScripts:  append([]string(nil), r.cfg.FilterRepoScripts...),
+		FilterRepoFlags:    append([]string(nil), r.cfg.FilterRepoFlags...),
+		PreRewriteScripts:  append([]string(nil), r.cfg.PreRewriteScripts...),
+		ExcludeRefPatterns: append([]string(nil), r.cfg.ExcludeRefPatterns...),
+		SkipConfirm:        r.cfg.SkipConfirm,
+		NonInteractive:     r.cfg.NonInteractive,
 	}, nil
 }
 

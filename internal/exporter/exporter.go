@@ -178,6 +178,10 @@ func (e *Exporter) runTwoMode(ctx context.Context) error {
 
 func (e *Exporter) runCombinedMode(ctx context.Context) error {
 	rawCombined := e.wd.CombinedRawArchive()
+	if archiveComplete(e.wd.RawGitArchive()) && archiveComplete(e.wd.RawMetadataArchive()) {
+		output.Success("export complete")
+		return nil
+	}
 	if atomicfs.IsDirComplete(e.wd.GitExtractedDir()) && atomicfs.IsDirComplete(e.wd.MetadataExtractedDir()) {
 		_ = os.Remove(rawCombined)
 		output.Success("export complete")

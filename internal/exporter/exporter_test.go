@@ -236,13 +236,17 @@ func TestExporterRunTwoModeHTTPPayloadsAndCleanup(t *testing.T) {
 
 func TestExporterRunSkipsCompleteArchives(t *testing.T) {
 	archive := buildTarGz(t, map[string][]byte{"schema.json": []byte("{}")})
-	fake := &fakeAPI{pollSequence: []string{"exported"}, archiveBytes: [][]byte{archive}}
-	exp, wd := newTestExporter(t, fake, Config{Mode: ModeTwo})
-	require.NoError(t, os.WriteFile(wd.RawGitArchive(), archive, 0o644))
-	require.NoError(t, os.WriteFile(wd.RawMetadataArchive(), archive, 0o644))
+	for _, mode := range []Mode{ModeTwo, ModeCombined} {
+		t.Run(mode.String(), func(t *testing.T) {
+			fake := &fakeAPI{pollSequence: []string{"exported"}, archiveBytes: [][]byte{archive}}
+			exp, wd := newTestExporter(t, fake, Config{Mode: mode})
+			require.NoError(t, os.WriteFile(wd.RawGitArchive(), archive, 0o644))
+			require.NoError(t, os.WriteFile(wd.RawMetadataArchive(), archive, 0o644))
 
-	require.NoError(t, exp.Run(context.Background()))
-	assert.Equal(t, int32(0), atomic.LoadInt32(&fake.startCalled))
+			require.NoError(t, exp.Run(context.Background()))
+			assert.Equal(t, int32(0), atomic.LoadInt32(&fake.startCalled))
+		})
+	}
 }
 
 func TestExporterRunPersistsAndResumesMode(t *testing.T) {

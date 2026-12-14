@@ -76,6 +76,11 @@ func (w *WorkDir) CommitMap() string {
 	return filepath.Join(w.root, "commit-map")
 }
 
+// ExcludeRefPatternsFile records exclusions used to build the final git archive.
+func (w *WorkDir) ExcludeRefPatternsFile() string {
+	return filepath.Join(w.root, ".exclude-ref-patterns.json")
+}
+
 // ExportModeFile returns the absolute path to the persisted export mode marker.
 func (w *WorkDir) ExportModeFile() string {
 	return filepath.Join(w.root, ".export-mode")

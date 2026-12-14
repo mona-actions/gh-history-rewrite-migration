@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -132,6 +133,82 @@ func TestOrchestratorE2E_AnalyzeOnly(t *testing.T) {
 	assert.True(t, gitObjectExists(t, repos.Main, fx.largeBlob), "report-only run must leave history untouched")
 	assert.Contains(t, revListObjects(t, repos.Main), fx.largeBlob)
 	assertNoPartials(t, res.root)
+}
+
+func TestOrchestratorE2E_ExcludeRefs(t *testing.T) {
+	requireFilterRepo(t)
+	fx := buildStripFixture(t)
+	gitPath := filepath.Join(t.TempDir(), "raw.tar.gz")
+	require.NoError(t, os.WriteFile(gitPath, fx.archives.git, 0o644))
+	gitRoot := extractArchive(t, gitPath)
+	repos, err := workdir.FindBareRepo(gitRoot)
+	require.NoError(t, err)
+	originalHead := gitOutput(t, repos.Main, "rev-parse", "HEAD")
+
+	work := t.TempDir()
+	gitRun(t, work, "init", "-q")
+	writeFile(t, work, "excluded.bin", strings.Repeat("excluded history\n", 1024))
+	gitRun(t, work, "add", ".")
+	gitRun(t, work, "commit", "-q", "-m", "excluded-only root")
+	excluded := gitOutput(t, work, "rev-parse", "HEAD")
+	excludedBlob := gitOutput(t, work, "rev-parse", "HEAD:excluded.bin")
+	gitRun(t, work, "push", "-q", repos.Main, "HEAD:refs/__gh__/svn/v4")
+	gitRun(t, repos.Main, "update-ref", "refs/__gh__/svn/v4-wip-test", excluded)
+	gitRun(t, repos.Main, "pack-refs", "--all")
+	gitRun(t, repos.Main, "repack", "-ad")
+	require.NoError(t, commitarchive.ReTarDir(gitRoot, gitPath))
+	fx.archives.git = mustReadFile(t, gitPath)
+
+	metaPath := filepath.Join(t.TempDir(), "metadata.tar.gz")
+	require.NoError(t, os.WriteFile(metaPath, fx.archives.metadata, 0o644))
+	metaRoot := extractArchive(t, metaPath)
+	writeFile(t, metaRoot, "issues_000001.json", `[{"retained":"`+originalHead+`","excluded":"`+excluded+`"}]`)
+	require.NoError(t, commitarchive.ReTarDir(metaRoot, metaPath))
+	fx.archives.metadata = mustReadFile(t, metaPath)
+	fx.archives.combined = combinedFixtureArchive(t, fx.archives.git, fx.archives.metadata)
+
+	for _, mode := range []exporter.Mode{exporter.ModeTwo, exporter.ModeCombined} {
+		for _, operation := range []string{"refs-only", "size-strip", "path-strip"} {
+			t.Run(mode.String()+"/"+operation, func(t *testing.T) {
+				res := runOrchestratorE2E(t, mode, fx.archives, rewriter.Config{
+					ExcludeRefPatterns: []string{"refs/__gh__/*"},
+					StripLargeFiles:    operation != "refs-only",
+					Analyze:            operation == "path-strip",
+					LargeFileThreshold: stripFixtureThreshold,
+					SkipConfirm:        true,
+				})
+				assert.FileExists(t, res.wd.RawGitArchive())
+				assert.FileExists(t, res.wd.RawMetadataArchive())
+				bare := rewrittenBareRepo(t, res.wd)
+				assert.NotContains(t, gitOutput(t, bare, "for-each-ref", "--format=%(refname)"), "refs/__gh__/")
+				assert.False(t, gitObjectExists(t, bare, excluded))
+				assert.False(t, gitObjectExists(t, bare, excludedBlob))
+				assert.True(t, gitObjectExists(t, bare, fx.keepBlob))
+				if operation == "size-strip" {
+					assert.Equal(t, fx.largeBlob+"\t4096\n", string(mustReadFile(t, res.wd.LargeBlobsTxt())),
+						"excluded blobs must be removed before the all-object scan")
+				}
+				if operation == "path-strip" {
+					assert.Equal(t, stripFixtureLargePath+"\n", string(mustReadFile(t, res.wd.CleanupTxt())))
+				}
+				if operation == "refs-only" {
+					assert.NoFileExists(t, res.wd.CommitMap())
+					assert.Equal(t, mustReadFile(t, res.wd.RawMetadataArchive()), mustReadFile(t, res.wd.MetadataArchive()))
+				} else {
+					assert.NotContains(t, string(mustReadFile(t, res.wd.CommitMap())), excluded)
+				}
+				var metadata []map[string]string
+				finalMeta := extractArchive(t, res.wd.MetadataArchive())
+				require.NoError(t, json.Unmarshal(mustReadFile(t, filepath.Join(finalMeta, "issues_000001.json")), &metadata))
+				require.Len(t, metadata, 1)
+				assert.Equal(t, excluded, metadata[0]["excluded"], "excluded-only SHAs have no invented replacement")
+				assert.Equal(t, gitOutput(t, bare, "rev-parse", "HEAD"), metadata[0]["retained"])
+				assert.Contains(t, strings.Join(res.output.warns, "\n"), "SHAs absent from the commit-map remain unchanged")
+				assertImportReceivedArchives(t, res.importer, res.wd)
+				assertNoPartials(t, res.root)
+			})
+		}
+	}
 }
 
 // buildStripFixture builds a GEI-style git + metadata archive pair around a

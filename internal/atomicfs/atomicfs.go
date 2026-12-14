@@ -155,21 +155,31 @@ func CopyTree(src, dst string) error {
 	return nil
 }
 
+const completeSentinel = ".complete"
+
 // MarkDirComplete writes <dir>/.complete sentinel file. dir must exist.
 func MarkDirComplete(dir string) error {
-	return os.WriteFile(filepath.Join(dir, ".complete"), nil, 0o644)
+	return os.WriteFile(filepath.Join(dir, completeSentinel), nil, 0o644)
 }
 
 // IsDirComplete reports whether <dir>/.complete exists.
 func IsDirComplete(dir string) bool {
-	_, err := os.Stat(filepath.Join(dir, ".complete"))
+	_, err := os.Stat(filepath.Join(dir, completeSentinel))
 	return err == nil
 }
 
-// InvalidateDirComplete removes <dir>/.complete (best-effort) so a later resume
-// won't treat a half-written directory as complete.
+// InvalidateDirComplete is the best-effort form of RemoveDirComplete so a later
+// resume won't treat a half-written directory as complete.
 func InvalidateDirComplete(dir string) {
-	_ = os.Remove(filepath.Join(dir, ".complete"))
+	_ = RemoveDirComplete(dir)
+}
+
+// RemoveDirComplete removes <dir>/.complete, ignoring only a missing sentinel.
+func RemoveDirComplete(dir string) error {
+	if err := os.Remove(filepath.Join(dir, completeSentinel)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove completion sentinel in %s: %w", dir, err)
+	}
+	return nil
 }
 
 // IsFileComplete reports whether path exists and has no .partial sibling
