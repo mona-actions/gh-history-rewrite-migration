@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/mona-actions/gh-history-rewrite-migration/internal/atomicfs"
 	"github.com/mona-actions/gh-history-rewrite-migration/internal/filterrepo"
 	"github.com/mona-actions/gh-history-rewrite-migration/internal/largefiles"
 	"github.com/mona-actions/gh-history-rewrite-migration/internal/output"
@@ -145,6 +146,10 @@ func runRewrite(cmd *cobra.Command, _ []string) error {
 			remapRes.CommitsRemapped, remapRes.FilesScanned))
 	} else {
 		output.Warn("no commit-map found; skipping metadata remap (filter-repo produced no rewrites)")
+		// Copy the raw metadata archive so import still finds it.
+		if err := atomicfs.CopyFile(wd.RawMetadataArchive(), wd.MetadataArchive()); err != nil {
+			return fmt.Errorf("failed to copy metadata archive (re-run export if missing): %w", err)
+		}
 	}
 
 	return nil
